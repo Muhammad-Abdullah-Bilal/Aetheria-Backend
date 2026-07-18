@@ -56,17 +56,20 @@ def create_or_update_session(thread_id: str, title: str = None) -> dict:
         update_data = {
             "updated_at": now
         }
+        set_on_insert = {
+            "created_at": now
+        }
+        
         if title:
             update_data["title"] = title
+        else:
+            set_on_insert["title"] = "Chat Session"
 
         session = sessions_collection.find_one_and_update(
             {"thread_id": thread_id},
             {
                 "$set": update_data,
-                "$setOnInsert": {
-                    "created_at": now,
-                    "title": title or "Chat Session"
-                }
+                "$setOnInsert": set_on_insert
             },
             upsert=True,
             return_document=True
