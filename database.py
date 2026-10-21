@@ -22,34 +22,66 @@ use_mongodb = False
 checkpointer = None
 sessions_collection = None
 db = None
+client = None
 _in_memory_sessions = {}
 
-# Try connecting to MongoDB with a short timeout
-try:
-    logger.info(f"Connecting to MongoDB at {MONGODB_URI}...")
-    client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=2000)
-    # Trigger a connection attempt
-    client.admin.command('ping')
-    
-    db = client[MONGODB_DB_NAME]
-    checkpointer = MongoDBSaver(client, db_name=MONGODB_DB_NAME)
-    sessions_collection = db["chat_sessions"]
-    use_mongodb = True
-    logger.info("✔ MongoDB connection successful. Using MongoDB for state persistence.")
-except (ServerSelectionTimeoutError, Exception) as e:
-    logger.warning(
-        f"⚠️ MongoDB connection failed: {e}.\n"
-        f"Falling back to in-memory checkpointer (MemorySaver) and session storage. "
-        f"Chat sessions will NOT persist across server restarts."
-    )
-    use_mongodb = False
-    checkpointer = MemorySaver()
+def try_connect(timeout_ms: int = 10000) -> bool:
+    """
+    Attempts to establish or restore connection to MongoDB.
+    Uses a 10s timeout by default to accommodate remote cloud replica set latency.
+    """
+    global use_mongodb, checkpointer, sessions_collection, db, client
+    try:
+        logger.info(f"Connecting to MongoDB at {MONGODB_URI}...")
+        _client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=timeout_ms)
+        # Test connection
+        _client.admin.command('ping')
+        
+        client = _client
+        db = client[MONGODB_DB_NAME]
+        checkpointer = MongoDBSaver(client, db_name=MONGODB_DB_NAME)
+        sessions_collection = db["chat_sessions"]
+        use_mongodb = True
+        logger.info("✔ MongoDB connection successful. Using MongoDB for state persistence.")
+        
+        # If there were any temporary sessions created while in in-memory mode, migrate them to Atlas
+        if _in_memory_sessions and sessions_collection is not None:
+            for tid, sess in list(_in_memory_sessions.items()):
+                try:
+                    sessions_collection.update_one(
+                        {"thread_id": tid},
+                        {
+                            "$set": {"updated_at": sess["updated_at"], "title": sess["title"]},
+                            "$setOnInsert": {"created_at": sess["created_at"]}
+                        },
+                        upsert=True
+                    )
+                except Exception:
+                    pass
+        return True
+    except (ServerSelectionTimeoutError, Exception) as e:
+        logger.warning(
+            f"⚠️ MongoDB connection failed: {e}.\n"
+            f"Falling back to in-memory checkpointer (MemorySaver) and session storage. "
+            f"Chat sessions will NOT persist across server restarts."
+        )
+        use_mongodb = False
+        if checkpointer is None:
+            checkpointer = MemorySaver()
+        return False
+
+# Initial connection attempt at import time
+try_connect(timeout_ms=10000)
 
 def create_or_update_session(thread_id: str, title: str = None) -> dict:
     """
     Creates a new chat session metadata entry or updates an existing one's updated_at timestamp.
     If title is provided, updates the title.
     """
+    global use_mongodb
+    if not use_mongodb:
+        try_connect(timeout_ms=5000)
+
     now = datetime.utcnow()
     
     if use_mongodb and sessions_collection is not None:
@@ -94,6 +126,10 @@ def get_sessions() -> list:
     """
     Retrieves all chat sessions sorted by updated_at descending.
     """
+    global use_mongodb
+    if not use_mongodb:
+        try_connect(timeout_ms=5000)
+
     if use_mongodb and sessions_collection is not None:
         sessions = list(sessions_collection.find({}, {"_id": 0}).sort("updated_at", -1))
         # Format datetime objects to ISO strings
@@ -120,6 +156,10 @@ def delete_session(thread_id: str):
     """
     Deletes the session metadata and all related checkpoint states.
     """
+    global use_mongodb
+    if not use_mongodb:
+        try_connect(timeout_ms=5000)
+
     if use_mongodb and db is not None:
         sessions_collection.delete_one({"thread_id": thread_id})
         db["checkpoints"].delete_many({"thread_id": thread_id})
@@ -128,5 +168,3 @@ def delete_session(thread_id: str):
         # In-memory deletion
         if thread_id in _in_memory_sessions:
             del _in_memory_sessions[thread_id]
-        # For MemorySaver, the checkpoints are stored in memory and will naturally clear
-        # on restart. There is no need for manual deletion from MemorySaver.
